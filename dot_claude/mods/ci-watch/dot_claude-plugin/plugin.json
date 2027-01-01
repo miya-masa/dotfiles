@@ -1,0 +1,1 @@
+{ "name": "ci-watch", "version": "0.1.0", "description": "MR/PR の CI を 60 秒ごとに見張り、終わったらセッションを起こす（ツール mcp__ci-watch__watch）" }

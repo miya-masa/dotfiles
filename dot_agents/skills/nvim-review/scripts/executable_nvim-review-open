@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""main の作業用 workspace の nvim に「base..作業ツリー」の diffview を開かせる。
+
+使い方: nvim-review-open [--base REV] [--repo PATH]
+        nvim-review-open --file PATH [--file PATH ...]
+
+Agent (Claude Code / Codex) が実装を終えて人間にレビューを求めるときに呼ぶ。
+開く先は呼び出し元 main の作業用 workspace (sebas が用意する。上に nvim、
+下に shell)。母艦の workspace にはペインを足さない。作業 WS が無ければ
+`sebas ws open` が作り、そこの nvim の RPC socket
+(~/.local/state/nvim/servers/<作業 WS>.sock、nvim 側は config/options.lua で
+listen する) に接続して `:DiffviewOpen <base>` を実行する。diffview は常に
+`tab split` で新しいタブページを作るので、開いているバッファやウィンドウは
+壊さない。
+
+--file を付けると diff ではなく、そのファイルを 1 つずつ新しいタブで開く
+(git は見ない。どこかのウィンドウに表示中なら読み直すだけでタブは増やさない)。Agent が下書きやレポートをファイルに書き出して人間に
+読ませるときに使う。
+
+人間のフォーカスは動かさない (別の作業中のことが多い)。作業 WS へは人間が
+herdr の prefix+w (sebas ws toggle) で移る。
+
+人間が insert mode の間は開かない。RPC の ex コマンドはモードを変えないので、
+diffview の右側 (作業ツリーの実ファイル) にフォーカスが移った状態で打鍵が
+そのままファイルへ入ってしまう。
+
+untracked file は commit と作業ツリーの比較では diffview に出ない (git adapter
+の show_untracked は STAGE vs LOCAL のときだけ true)。既定では index を触らず
+一覧を stderr に出すだけにし、--intent-to-add が付いたときだけ `git add -N` で
+diff に載せる。
+
+失敗しても Agent の gate を止めないよう、エラーは stderr に 1 行出して
+exit 1 で返すだけにする。呼び出し側は成否に関わらず提示を続けてよい。
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+def warn(message):
+    sys.stderr.write("nvim-review-open: %s\n" % message)
+
+
+def git(repo, *args):
+    result = subprocess.run(
+        ["git", "-C", repo] + list(args), capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
+
+
+def resolve_repo(path):
+    top = git(path, "rev-parse", "--show-toplevel")
+    if not top:
+        warn("not a git repository: %s" % path)
+        sys.exit(1)
+    return top
+
+
+def resolve_base(repo, explicit):
+    """比較起点を決める。既定は default branch との merge-base。
+
+    Agent は固定した base を持っているので --base で渡すのが正。ここでの
+    推定は手で叩いたときのための fallback。"""
+    if explicit:
+        resolved = git(repo, "rev-parse", "--verify", "--quiet", explicit + "^{commit}")
+        if not resolved:
+            warn("unknown base revision: %s" % explicit)
+            sys.exit(1)
+        return resolved
+
+    head = git(repo, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+    candidates = []
+    if head:
+        candidates.append(head.replace("refs/remotes/", "", 1))
+    candidates += ["origin/main", "origin/master", "main", "master"]
+
+    for candidate in candidates:
+        merge_base = git(repo, "merge-base", candidate, "HEAD")
+        if merge_base:
+            return merge_base
+
+    warn("failed to resolve a base revision; falling back to HEAD")
+    return "HEAD"
+
+
+def untracked_files(repo):
+    out = git(repo, "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard")
+    return [line for line in (out or "").splitlines() if line]
+
+
+def announce_untracked(repo, paths, intent_to_add):
+    """untracked は commit vs 作業ツリーの diffview に出ない。
+
+    既定では index を触らず一覧を知らせるだけにする。--intent-to-add を付けた
+    ときだけ `git add -N` して diff に載せる (index に intent-to-add が付く。
+    `git reset` で戻せるが、途中まで stage している人間の作業には割り込む)。"""
+    if not paths:
+        return
+    if intent_to_add:
+        if git(repo, "add", "-N", "--", *paths) is None:
+            warn("failed to intent-to-add %d untracked file(s)" % len(paths))
+        return
+    warn(
+        "%d untracked file(s) will not appear in the diff: %s"
+        % (len(paths), ", ".join(paths[:10]) + (" ..." if len(paths) > 10 else ""))
+    )
+
+
+def vim_string(value):
+    """Vim script の double-quoted 文字列リテラルへ変換する。
+
+    パスに空白や `"` が含まれると `execute("...")` の文字列が閉じてしまい、
+    ex コマンドの引数分割でも壊れる。式は argv で渡すのでシェルは経由しない。"""
+    return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def remote_expr(sock, expr):
+    """生きている nvim に式を評価させる。"""
+    result = subprocess.run(
+        ["nvim", "--server", sock, "--remote-expr", expr],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        warn("remote-expr failed: %s" % (result.stderr.strip() or expr))
+        return False, ""
+    return True, result.stdout
+
+
+def open_in_running_nvim(sock, ex_commands):
+    # insert / visual / operator-pending 中に開かない。ex コマンドはモードを
+    # 変えないので、diffview が右側 (作業ツリーの実ファイル) にフォーカスを
+    # 移した後の打鍵がそのままファイルへ入る。
+    ok, mode = remote_expr(sock, "mode(1)")
+    if not ok:
+        return False
+    if not mode.startswith("n"):
+        warn("nvim is in %r mode; not opening the diff (press <leader>ao when ready)" % mode)
+        return False
+
+    # 外部で書き換えられたバッファを読み直す。W12 の確認で止まることがあるので
+    # 失敗しても diff を開く方を優先する。
+    remote_expr(sock, 'execute("checktime")')
+
+    for expr in ex_commands:
+        if not remote_expr(sock, expr)[0]:
+            return False
+    return True
+
+
+def diffview_command(repo, base):
+    # DiffviewOpen は `tab split` するので既存のタブ・ウィンドウは残る。
+    return 'execute("DiffviewOpen " . %s . " -C" . fnameescape(%s))' % (
+        vim_string(base),
+        vim_string(repo),
+    )
+
+
+def tabedit_command(path):
+    # どこかのウィンドウに表示中なら、タブを増やさない (中身は直前の checktime で
+    # 読み直し済み)。判定と tabedit を 1 回の式で行い、hook の連続呼び出しで
+    # タブが二重にならないようにする。
+    p = vim_string(path)
+    return (
+        'execute(empty(filter(getwininfo(), {_, w -> resolve(fnamemodify(bufname(w.bufnr), ":p")) ==# resolve(%s)}))'
+        ' ? "tabedit " . fnameescape(%s) : "")' % (p, p)
+    )
+
+
+def open_work_ws():
+    """作業 WS (nvim が listen 済み) を用意させ、その記録を返す。
+
+    新しく作る時の cwd は main の作業ディレクトリ (--repo ではない)。"""
+    args = ["sebas", "ws", "open", "--cwd", os.getcwd()]
+    result = subprocess.run(args, capture_output=True, text=True)
+    sys.stderr.write(result.stderr)
+    if result.returncode != 0:
+        return None
+    try:
+        return json.loads(result.stdout)
+    except json.JSONDecodeError:
+        warn("sebas ws open returned unparsable output")
+        return None
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--base", help="比較起点。省略時は default branch との merge-base")
+    parser.add_argument("--repo", default=os.getcwd(), help="対象リポジトリ (既定: cwd)")
+    parser.add_argument(
+        "--file",
+        action="append",
+        default=[],
+        help="diff ではなくこのファイルを新しいタブで開く (表示中なら読み直すだけ。複数指定可、git を見ない)",
+    )
+    parser.add_argument(
+        "--intent-to-add",
+        action="store_true",
+        help="untracked file を `git add -N` して diff に載せる (index を触る)",
+    )
+    args = parser.parse_args()
+
+    if args.file:
+        files = [os.path.abspath(path) for path in args.file]
+        missing = [path for path in files if not os.path.isfile(path)]
+        if missing:
+            warn("no such file: %s" % ", ".join(missing))
+            return 1
+        ex_commands = [tabedit_command(path) for path in files]
+        done = "%d file(s)" % len(files)
+    else:
+        repo = resolve_repo(args.repo)
+        base = resolve_base(repo, args.base)
+        announce_untracked(repo, untracked_files(repo), args.intent_to_add)
+        ex_commands = [diffview_command(repo, base)]
+        done = "diffview against %s" % base[:12]
+
+    if not os.environ.get("HERDR_PANE_ID"):
+        warn("HERDR_PANE_ID is not set; nothing to open")
+        return 1
+
+    record = open_work_ws()
+    if not record:
+        return 1
+    if not open_in_running_nvim(record["nvim_socket"], ex_commands):
+        return 1
+    print("opened %s in %s (%s)" % (done, record["label"], record["workspace_id"]))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        # 提示の直前に呼ばれるので、traceback を出して gate を汚さない。
+        warn("aborted: %s" % exc)
+        sys.exit(1)

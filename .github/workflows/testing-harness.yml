@@ -1,0 +1,23 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y zsh
+      - run: python3 -m pip install pytest pyyaml
+      # The Neovim tests need the plugins that LazyVim installs
+      - run: python3 -m pytest --ignore-glob="*test_nvim_*"

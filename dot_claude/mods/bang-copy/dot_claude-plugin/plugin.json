@@ -1,0 +1,1 @@
+{ "name": "bang-copy", "version": "0.1.0", "description": "master/main への git push を頼まれた時、`! <コマンド>` をコピーするボタンをプロンプトの上に出す", "types": "./types/index.d.ts" }

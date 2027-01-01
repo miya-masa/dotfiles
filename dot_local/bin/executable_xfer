@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# rclone で ssh config の Host と rclone の remote にファイルを送受信する。<name> は Host か remote 名だけを受け付ける。
+# 使い方: xfer ls <name>:<path> | xfer get <name>:<path> <localdir> [--dry-run] | xfer put <localpath> <name>:<dir> [--dry-run]
+#         xfer sync ...（rsync で手作業の同期。xfer sync --help） | xfer open ...（Mac へ送って開く。xfer open --help）
+set -euo pipefail
+
+# sync と open は別のスクリプトが持つ。後ろの引数をそのまま渡す
+case "${1:-}" in
+  sync | open) exec "$HOME/.local/libexec/xfer-$1" "${@:2}" ;;
+esac
+
+shopt -s nullglob
+
+# 環境変数で rclone の remote・設定ファイル・ssh の指定を差し替えられないよう、RCLONE_* と XDG_CONFIG_HOME を消す
+while read -r var_name; do
+  unset "$var_name"
+done < <(compgen -e | grep '^RCLONE_' || true)
+unset XDG_CONFIG_HOME
+
+# 手元のパスを rclone に渡す形にする。相対パスに ./ を付け、`:` を含む名前が remote や接続文字列と読まれないようにする
+to_local_path() {
+  # 空のまま ./ にすると今のディレクトリ全体を送るので止める
+  if [ -z "$1" ]; then
+    echo "xfer: 手元のパスが空です" >&2
+    exit 2
+  fi
+  case "$1" in
+    /*) echo "$1" ;;
+    *) echo "./$1" ;;
+  esac
+}
+
+# <name>:<path> を rclone の行き先に直す。remote 名はそのまま、ssh の Host は sftp の接続文字列にする
+to_rclone_target() {
+  local name="${1%%:*}"
+  local path="${1#*:}"
+  if [ "$name" = "$1" ] || ! [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "xfer: <name>:<path> の形で書いてください: $1" >&2
+    exit 2
+  fi
+  if rclone listremotes | grep -qxF "$name:"; then
+    echo "$name:$path"
+    return
+  fi
+  local ssh_config_files=("$HOME/.ssh/config")
+  if [ -d "$HOME/.ssh/conf.d" ]; then
+    ssh_config_files+=("$HOME"/.ssh/conf.d/*)
+  fi
+  # Host 行の名前を 1 つずつ取り出す（* ? ! を含むパターンは除く）
+  # 読めないファイルがあっても他のファイルの Host で判定できるよう、awk の失敗は無視する
+  if { awk '$1 == "Host" { for (i = 2; i <= NF; i++) if ($i !~ /[*?!]/) print $i }' "${ssh_config_files[@]}" 2>/dev/null || true; } | grep -qxF "$name"; then
+    echo ":sftp,ssh='ssh $name':$path"
+    return
+  fi
+  echo "xfer: ssh config の Host にも rclone の remote にも無い名前です: $name" >&2
+  exit 2
+}
+
+usage="使い方: xfer ls <name>:<path> | xfer get <name>:<path> <localdir> [--dry-run] | xfer put <localpath> <name>:<dir> [--dry-run] | xfer sync --help | xfer open --help"
+subcommand="${1:-}"
+case "$subcommand" in
+  ls)
+    if [ $# -ne 2 ]; then
+      echo "$usage" >&2
+      exit 2
+    fi
+    # 1. 行き先のディレクトリの中を 1 階層だけ見る
+    target=$(to_rclone_target "$2")
+    rclone lsf "$target" --max-depth 1 --log-level ERROR
+    ;;
+  get | put)
+    # 4 番目は --dry-run だけを受け付ける。綴りを誤った時に黙って本当に送らないよう、それ以外は止める
+    if [ $# -lt 3 ] || [ $# -gt 4 ] || { [ $# -eq 4 ] && [ "$4" != --dry-run ]; }; then
+      echo "$usage" >&2
+      exit 2
+    fi
+    if [ "$subcommand" = get ]; then
+      source_path=$(to_rclone_target "$2")
+      dest_path=$(to_local_path "$3")
+    else
+      source_path=$(to_local_path "$2")
+      dest_path=$(to_rclone_target "$3")
+    fi
+    if [ $# -eq 4 ]; then
+      # 1. 何が送られるかだけを見る
+      rclone copy "$source_path" "$dest_path" --dry-run
+      exit 0
+    fi
+    # 1. 送る
+    rclone copy "$source_path" "$dest_path"
+    # 2. 送った物が行き先にあり、中身が同じかを確かめる（共通のハッシュが無い相手とは size だけで比べる）
+    rclone check "$source_path" "$dest_path" --one-way
+    ;;
+  *)
+    echo "$usage" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,44 @@
+# Worktree path: inside the repository
+worktree-path = "{{ repo_path }}/.worktrees/{{ branch | sanitize }}"
+
+# LLM commit messages via Codex
+[commit.generation]
+command = "codex exec -m gpt-6-luna -c model_reasoning_effort='low' -c system_prompt='' --sandbox=read-only --json - | jq -sr '[.[] | select(.item.type? == \"agent_message\")] | last.item.text'"
+template-append = """
+- Use Conventional Commits format: `<type>(<scope>): <subject>`.
+- Write the subject in English, using imperative mood, starting with lowercase, with no trailing period.
+- Do not use emoji.
+- Do not add AI attribution, `Co-authored-by`, or other generated-by signatures.
+- Include a `BREAKING CHANGE:` footer when the change breaks an existing contract.
+"""
+
+# Stage only explicitly selected changes before commit
+[commit]
+stage = "none"
+
+# Merge defaults (Boris tip: always squash)
+[merge]
+squash = true
+rebase = true
+remove = true
+verify = true
+
+# Switch picker with delta
+[switch.picker]
+pager = "delta --paging=never"
+
+# Copy gitignored files (node_modules, build artifacts, etc.) to new worktrees
+# Exclude heavy caches that should be rebuilt, and .aidocs/ whose workflow
+# artifact is the single state authority in the parent repository: a copy goes
+# stale as the workflow advances and splits the state. .review/ holds the review
+# comments of one worktree's diff; the parent's archive does not belong to a new one.
+[step.copy-ignored]
+exclude = [".cache/", ".turbo/", ".omc/", ".aidocs/", ".review/", ".review/archive/"]
+
+[[post-start]]
+copy = "wt step copy-ignored"
+
+
+# Use the stable envelope format for machine-readable worktree listings
+[list]
+json-schema = 2

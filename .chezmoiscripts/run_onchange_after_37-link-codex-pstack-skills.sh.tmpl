@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# 普段の Claude Code（~/.claude）に入れた pstack の skill を、Codex から $poteto-mode などで呼べるようにする。
+# 最新版の skills/<name> を ~/.codex/skills/<name> に、版の dir を ~/.codex/pstack に symlink する。
+# 入れる script（run_onchange_after_16）の後に流す。何度流しても同じ形になる。
+# 使う版: {{ if stat (joinPath .chezmoi.homeDir ".claude/plugins/installed_plugins.json") }}{{ include (joinPath .chezmoi.homeDir ".claude/plugins/installed_plugins.json") | sha256sum }}{{ end }}
+# 入っている版: {{ glob (joinPath .chezmoi.homeDir ".claude/plugins/cache/cursor-plugins/pstack/*") | join " " }}
+# （版が増えると上の行が変わるので、chezmoi apply がこの script を流し直す）
+set -euo pipefail
+# macOS の chezmoi は Homebrew の jq を PATH に持たない
+PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+cache="$HOME/.claude/plugins/cache/cursor-plugins/pstack"
+skills="$HOME/.codex/skills"
+mkdir -p "$skills"
+
+# 1. 版を選ぶ。Claude Code が使っている版（installed_plugins.json の installPath）を正にし、
+#    読めない時だけ cache の中の最新版（0.15.51 のような版を数として並べる）にする
+latest=""
+installed="$HOME/.claude/plugins/installed_plugins.json"
+if [ -f "$installed" ] && command -v jq >/dev/null; then
+  path=$(jq -r '.plugins["pstack@cursor-plugins"][0].installPath // empty' "$installed" 2>/dev/null || true)
+  if [ -n "$path" ] && [ -d "$path/skills" ] && [ "$(dirname "$path")" = "$cache" ]; then
+    latest=$(basename "$path")
+  fi
+fi
+if [ -z "$latest" ] && [ -d "$cache" ]; then
+  latest=$(find "$cache" -mindepth 1 -maxdepth 1 -type d ! -exec test -e '{}/.orphaned_at' \; -exec basename {} \; | sort -t . -k 1,1n -k 2,2n -k 3,3n | tail -n 1)
+fi
+want="$cache/$latest/skills"
+
+# 2. 前に張った link（pstack の cache を指すもの）のうち、最新版の同じ名前を指さないものを消す
+for link in "$skills"/* "$HOME/.codex/pstack"; do
+  [ -L "$link" ] || continue
+  target=$(readlink "$link")
+  case "$target" in
+    "$cache"/*) ;;
+    *) continue ;;
+  esac
+  expected="$want/$(basename "$link")"
+  [ "$link" = "$HOME/.codex/pstack" ] && expected="$cache/$latest"
+  if [ -n "$latest" ] && [ "$target" = "$expected" ] && [ -e "$target" ]; then
+    continue
+  fi
+  rm -- "$link"
+done
+
+if [ -z "$latest" ]; then
+  echo "pstack is not installed in $cache; no Codex links"
+  exit 0
+fi
+
+# 3. 最新版を張る。同じ名前が既にあれば（Codex の skill など）張らずに名前を出す
+link_once() {
+  local target=$1 link=$2
+  if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then
+    return
+  fi
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    echo "skipped pstack link $(basename "$link"): $link already exists"
+    return
+  fi
+  ln -s "$target" "$link"
+}
+
+link_once "$cache/$latest" "$HOME/.codex/pstack"
+for dir in "$want"/*/; do
+  [ -d "$dir" ] || continue
+  name=$(basename "$dir")
+  link_once "$want/$name" "$skills/$name"
+done

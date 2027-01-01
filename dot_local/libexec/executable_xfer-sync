@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# xfer sync: rsync + ssh utility wrapper for use by hand
+# Subcommands:
+#   xfer sync ssh          -> fzf pick host, then ssh
+#   xfer sync push SRC     -> fzf pick host, then rsync SRC -> host:DEST (prompt)
+#   xfer sync pull SRC     -> fzf pick host, then rsync host:SRC -> DEST (prompt)
+#   xfer sync SRC DST      -> rsync wrapper
+
+# -------- helpers --------
+
+die() { echo "xfer sync: $*" >&2; exit 1; }
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+ssh_config_files() {
+  # Prefer config + conf.d/* pattern (works with your Include style).
+  # If you use different Include patterns, add them here.
+  local files=()
+  [[ -f "$HOME/.ssh/config" ]] && files+=("$HOME/.ssh/config")
+  if [[ -d "$HOME/.ssh/conf.d" ]]; then
+    # glob may expand to itself if empty depending on shell; handle safely
+    local f
+    for f in "$HOME/.ssh/conf.d"/*; do
+      [[ -f "$f" ]] && files+=("$f")
+    done
+  fi
+  printf '%s\n' "${files[@]}"
+}
+
+list_hosts() {
+  # Extract Host entries, ignoring:
+  # - Host *
+  # - wildcard patterns containing * ? !
+  # - multiple patterns on one Host line (we emit each)
+  local files
+  mapfile -t files < <(ssh_config_files)
+  [[ ${#files[@]} -gt 0 ]] || die "no ssh config files found in ~/.ssh/config or ~/.ssh/conf.d/*"
+
+  awk '
+    $1=="Host" {
+      for(i=2;i<=NF;i++){
+        h=$i
+        if(h=="*") continue
+        if(h ~ /[*?!]/) continue
+        print h
+      }
+    }
+  ' "${files[@]}" 2>/dev/null | sort -u
+}
+
+pick_host() {
+  have fzf || die "fzf not found. Install: sudo apt install fzf"
+  local host
+  host=$(list_hosts | fzf --prompt="ssh host> " --height=40% --reverse) || return 1
+  echo "$host"
+}
+
+pick_host_with_preview() {
+  have fzf || die "fzf not found. Install: sudo apt install fzf"
+  local files; files="$(ssh_config_files | tr '\n' ' ')"
+  local host
+  host=$(list_hosts | fzf \
+    --prompt="ssh host> " --height=50% --reverse \
+    --preview "grep -n -A6 -E '^[[:space:]]*Host([[:space:]]+|.*[[:space:]]){}([[:space:]]+|$)' $files 2>/dev/null | sed -n '1,120p'") || return 1
+  echo "$host"
+}
+
+default_rsync_opts() {
+  # Print as NUL-separated to avoid word-splitting issues
+  printf '%s\0' \
+    "-a" \
+    "--partial" \
+    "--partial-dir=.rsync-partial" \
+    "--human-readable" \
+    "--progress" \
+    "--stats" \
+    "--rsync-path=PATH=/opt/homebrew/bin:\$PATH rsync"
+}
+
+run_rsync() {
+  local src="$1" dst="$2"
+  shift 2
+
+  local -a opts=()
+  while IFS= read -r -d '' o; do opts+=("$o"); done < <(default_rsync_opts)
+
+  # ssh transport: rely on ~/.ssh/config (ProxyJump/ControlMaster/etc)
+  opts+=("-e" "ssh")
+
+  # extra opts from caller
+  opts+=("$@")
+
+  rsync "${opts[@]}" -- "$src" "$dst"
+}
+
+prompt() {
+  local msg="$1" default="${2:-}"
+  local v
+  if [[ -n "$default" ]]; then
+    read -r -p "$msg [$default]: " v
+    echo "${v:-$default}"
+  else
+    read -r -p "$msg: " v
+    echo "$v"
+  fi
+}
+
+usage() {
+  cat <<'USAGE'
+Usage:
+  xfer sync ssh [--preview] [-- <ssh args...>]
+  xfer sync push <SRC> [--to <host>] [--dest <remote_path>] [-- <rsync args...>]
+  xfer sync pull <remote_path_or_rel> [--from <host>] [--dest <local_path>] [-- <rsync args...>]
+  xfer sync SRC DST [rsync args...]
+
+Examples:
+  xfer sync ssh
+  xfer sync ssh --preview
+  xfer sync ssh -- -t
+
+  xfer sync push ./data/
+  xfer sync push ./data/ --to target --dest /var/tmp/data/
+  xfer sync pull /var/log/app.log --from target --dest ./logs/
+
+Notes:
+  - Hosts are read from ~/.ssh/config and ~/.ssh/conf.d/* (Host * and wildcards excluded).
+  - ProxyJump / ForwardAgent / ControlMaster are handled by ssh config.
+USAGE
+}
+
+# -------- subcommands --------
+
+cmd_ssh() {
+  local preview=0
+  if [[ "${1:-}" == "--preview" ]]; then preview=1; shift; fi
+  if [[ "${1:-}" == "--" ]]; then shift; fi
+
+  local host
+  if [[ $preview -eq 1 ]]; then
+    host=$(pick_host_with_preview) || exit 1
+  else
+    host=$(pick_host) || exit 1
+  fi
+
+  exec ssh "$host" "$@"
+}
+
+cmd_push() {
+  [[ $# -ge 1 ]] || die "push requires SRC"
+  local src="$1"; shift
+
+  local host="" dest=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --to) host="${2:?}"; shift 2 ;;
+      --dest) dest="${2:?}"; shift 2 ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+
+  if [[ -z "$host" ]]; then host=$(pick_host) || exit 1; fi
+  if [[ -z "$dest" ]]; then dest=$(prompt "remote dest path on $host" "/var/tmp/"); fi
+
+  run_rsync "$src" "${host}:${dest}" "$@"
+}
+
+cmd_pull() {
+  [[ $# -ge 1 ]] || die "pull requires remote path (absolute or relative)"
+  local remote_path="$1"; shift
+
+  local host="" dest=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --from) host="${2:?}"; shift 2 ;;
+      --dest) dest="${2:?}"; shift 2 ;;
+      --) shift; break ;;
+      *) break ;;
+    esac
+  done
+
+  if [[ -z "$host" ]]; then host=$(pick_host) || exit 1; fi
+  if [[ -z "$dest" ]]; then dest=$(prompt "local dest path" "./"); fi
+
+  run_rsync "${host}:${remote_path}" "$dest" "$@"
+}
+
+cmd_sync() {
+  # Backward-compatible rsync wrapper with minimal parsing
+  [[ $# -ge 2 ]] || die "sync requires SRC and DST"
+  local src="$1" dst="$2"; shift 2
+  run_rsync "$src" "$dst" "$@"
+}
+
+main() {
+  local cmd="${1:-}"
+  case "$cmd" in
+    ssh) shift; cmd_ssh "$@" ;;
+    push) shift; cmd_push "$@" ;;
+    pull) shift; cmd_pull "$@" ;;
+    sync) shift; cmd_sync "$@" ;;
+    -h|--help|"") usage ;;
+    *)
+      # xfer sync SRC DST
+      if [[ $# -ge 2 ]]; then
+        cmd_sync "$@"
+      else
+        die "unknown subcommand: $cmd"
+      fi
+      ;;
+  esac
+}
+
+main "$@"

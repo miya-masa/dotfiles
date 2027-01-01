@@ -1,0 +1,4 @@
+interface:
+  display_name: "OpenAI prompt 設計"
+  short_description: "目的・境界・完了条件を保ち OpenAI 向けの過剰な指示を整理する"
+  default_prompt: "$writing-gpt-prompts を使い、依頼の目的と境界に合わせて作業してください。"

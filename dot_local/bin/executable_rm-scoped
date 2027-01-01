@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# rm-scoped <path>: 決まった 3 か所の配下だけを削除する。
+#
+# settings の deny `Bash(rm -rf:*)` は残したまま、この 1 本だけを allow する。
+# 消せるのは、symlink を解決した実パスが次のどれかに当たる時だけ。
+#   1. /tmp/claude-<uid>/<…>/<session>/scratchpad/ の配下（scratchpad そのものは除く）
+#   2. <repo>/.worktrees/<name> そのもの（未コミットの変更が無い時だけ。後で git worktree prune）
+#   3. /tmp/claude/ の配下（/tmp/claude そのものは除く）。symlink そのものを渡された時はリンクだけを外す。
+#      git の作業ツリーの中、linked worktree・bare repo を含むもの、未コミットの変更・stash・
+#      remote に無い commit がある clone を含むものは消さない
+set -euo pipefail
+
+die() {
+  echo "rm-scoped: $*" >&2
+  exit 1
+}
+
+(($# == 1)) || die "引数は 1 つだけ渡してください"
+arg="$1"
+[[ "$arg" != -* ]] || die "'-' で始まるパスは受け付けません"
+
+# 末尾の / を落とす（symlink に / を付けると、リンクではなく指す先として扱われるため）
+while [[ "$arg" == */ && "$arg" != "/" ]]; do arg="${arg%/}"; done
+
+if [[ ! -e "$arg" && ! -L "$arg" ]]; then
+  echo "rm-scoped: 既に無い: $arg"
+  exit 0
+fi
+
+# 存在するパスだけを実パスにする。macOS の realpath は -e を持たないが、存在しないパスは元から失敗する
+resolve() {
+  if [[ -n "$realpath_e" ]]; then
+    realpath -e -- "$1"
+  else
+    realpath -- "$1"
+  fi
+}
+realpath_e=""
+if realpath -e / >/dev/null 2>&1; then realpath_e=1; fi
+
+# 比べる基準も実パスにする（macOS では /tmp が /private/tmp への symlink）
+tmp_base="$(resolve /tmp)" || die "実パスを解決できません: /tmp"
+tmp_root="$tmp_base/claude"
+
+# git の作業ツリーの中か（$1 の親から $tmp_root の直下まで .git を探す）
+inside_repo() {
+  local p
+  p="$(dirname -- "$1")"
+  while [[ "$p" == "$tmp_root"/* ]]; do
+    if [[ -e "$p/.git" ]]; then
+      echo "$p"
+      return 0
+    fi
+    p="$(dirname -- "$p")"
+  done
+  return 1
+}
+
+# symlink そのものを渡された時は、リンクの置き場所で判定してリンクだけを外す（指す先は消さない）
+if [[ -L "$arg" ]]; then
+  link_dir="$(resolve "$(dirname -- "$arg")")" || die "実パスを解決できません: $arg"
+  link="$link_dir/$(basename -- "$arg")"
+  if [[ "$link" == "$tmp_root"/* ]]; then
+    if repo="$(inside_repo "$link")"; then
+      die "git の作業ツリーの中です（repo ごと渡すか git で消す）: $repo"
+    fi
+    rm -f -- "$link"
+    exit 0
+  fi
+  # 外に置いたリンク越しに /tmp/claude の中を消さない（指す先を直接渡してもらう）
+  if target="$(resolve "$arg" 2>/dev/null)" && [[ "$target" == "$tmp_root" || "$target" == "$tmp_root"/* ]]; then
+    die "$tmp_root の外に置いた symlink です（指す先を直接渡す）: $link"
+  fi
+fi
+
+real="$(resolve "$arg")" || die "実パスを解決できません: $arg"
+
+if [[ "$real" == "$tmp_root"/* ]]; then
+  if repo="$(inside_repo "$real")"; then
+    die "git の作業ツリーの中です（repo ごと渡すか git で消す）: $repo"
+  fi
+  if [[ -d "$real" ]]; then
+    # 消すと失われるものを持つ repo を含む時は消さない
+    while IFS= read -r -d '' g; do
+      repo="$(dirname -- "$g")"
+      # linked worktree は元の repo に登録が残るので、git worktree remove か .worktrees の経路で消す
+      [[ -d "$g" ]] || die "linked worktree（か submodule）を含みます: $repo"
+      [[ -z "$(find "$g/worktrees" -mindepth 1 -maxdepth 1 2>/dev/null | head -n 1)" ]] \
+        || die "linked worktree を持つ repo を含みます: $repo"
+      st="$(git -C "$repo" status --porcelain 2>/dev/null)" || die "git status を取れません: $repo"
+      [[ -z "$st" ]] || die "未コミットの変更がある repo を含みます: $repo"
+      stash="$(git -C "$repo" stash list 2>/dev/null)" || die "git stash list を取れません: $repo"
+      [[ -z "$stash" ]] || die "stash がある repo を含みます: $repo"
+      ahead="$(git -C "$repo" rev-list --max-count=1 --all --not --remotes 2>/dev/null)" \
+        || die "git rev-list を取れません: $repo"
+      [[ -z "$ahead" ]] || die "remote に無い commit がある repo を含みます: $repo"
+    done < <(find "$real" -name .git -prune -print0)
+    # bare repo（HEAD・objects・refs が並ぶ。.git の中は上で見た）は commit の行き先が分からないので消さない
+    while IFS= read -r -d '' o; do
+      bare="$(dirname -- "$o")"
+      if [[ -f "$bare/HEAD" && -d "$bare/refs" ]]; then
+        die "bare repo を含みます: $bare"
+      fi
+    done < <(find "$real" -name .git -prune -o -type d -name objects -print0)
+  fi
+  rm -rf -- "$real"
+  exit 0
+fi
+
+scratch_re="^$tmp_base/claude-$(id -u)/.+/scratchpad/.+"
+if [[ "$real" =~ $scratch_re ]]; then
+  rm -rf -- "$real"
+  exit 0
+fi
+
+parent="$(dirname -- "$real")"
+if [[ "$(basename -- "$parent")" == ".worktrees" && -d "$real" ]]; then
+  main_repo="$(dirname -- "$parent")"
+  # <repo> の linked worktree だけを対象にする（通常の clone や別 repo の worktree は消さない）
+  [[ -f "$real/.git" ]] || die "linked worktree ではありません: $real"
+  [[ "$(git -C "$main_repo" rev-parse --show-toplevel 2>/dev/null)" == "$main_repo" ]] \
+    || die "親が git repo のルートではありません: $main_repo"
+  [[ "$(git -C "$real" rev-parse --show-toplevel 2>/dev/null)" == "$real" ]] \
+    || die "worktree のルートではありません: $real"
+  common_wt="$(git -C "$real" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+  common_main="$(git -C "$main_repo" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+  [[ -n "$common_wt" && "$common_wt" == "$common_main" ]] || die "$main_repo の worktree ではありません: $real"
+  st="$(git -C "$real" status --porcelain)" || die "git status を取れません: $real"
+  [[ -z "$st" ]] || die "未コミットの変更があります: $real"
+  # detached HEAD の commit は branch に載っていなければ prune で辿れなくなる
+  if ! git -C "$real" symbolic-ref -q HEAD >/dev/null; then
+    [[ -n "$(git -C "$real" for-each-ref --contains HEAD refs/heads refs/remotes)" ]] \
+      || die "detached HEAD に branch へ載っていない commit があります: $real"
+  fi
+  rm -rf -- "$real"
+  git -C "$main_repo" worktree prune
+  exit 0
+fi
+
+die "許可した場所の外です: $real"

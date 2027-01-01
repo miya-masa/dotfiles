@@ -1,0 +1,121 @@
+# herdr の設定
+# 既定値と同じになる設定は書かない。ただし「見た目を tmux に寄せる」意図で
+# 固定したいものは、herdr 側の既定変更に追随しないよう明示的に書く。
+
+onboarding = false
+
+[theme]
+name = "catppuccin"
+auto_switch = false
+
+[keys]
+prefix = "ctrl+s"
+
+# tmux の bind | / bind - に対応
+split_vertical = "prefix+|"
+split_horizontal = "prefix+minus"
+
+# tmux の bind C-p / bind C-n に対応
+previous_tab = "prefix+ctrl+p"
+next_tab = "prefix+ctrl+n"
+
+# tmux に対応物が無い（session 移動は tp/tm の fzf 経由で済ませていた）。
+# workspace はサイドバーに縦に並ぶので上下を vim の k/j に対応させ、
+# ペイン移動 prefix+h/j/k/l に shift を足すと 1 段上のスコープ、と読ませる。
+# workspace 系が shift グループ（shift+n 新規 / shift+w rename / shift+d close）に揃う。
+previous_workspace = "prefix+shift+k"
+next_workspace = "prefix+shift+j"
+
+# tmux 既定に合わせる
+rename_tab = "prefix+comma"
+close_tab = "prefix+ampersand"
+detach = "prefix+d"
+
+# tmux の bind r に対応。押し出された herdr 既定を退避する
+reload_config = "prefix+r"
+resize_mode = "prefix+shift+r"
+
+# tmux の choose-session に対応。押し出された herdr 既定を退避する
+workspace_picker = "prefix+s"
+settings = "prefix+shift+s"
+
+# prefix+e は同期入力に譲る
+edit_scrollback = "prefix+shift+e"
+
+# tmux の bind e (synchronize-panes) に対応（1 回送信版）
+[[keys.command]]
+key = "prefix+e"
+type = "popup"
+command = "$HOME/.local/libexec/herdr-broadcast"
+description = "send one command to every pane in the tab"
+width = "80%"
+height = "20%"
+
+# main と、その作業用 WS（sebas が作る work/<slug>）を行き来する
+[[keys.command]]
+key = "prefix+w"
+type = "shell"
+command = "[ -x \"$HOME/.local/bin/sebas\" ] && \"$HOME/.local/bin/sebas\" ws toggle"
+description = "toggle between a main and its work workspace"
+
+# どの pane からでもセバスの pane へ戻る（sebas go）
+[[keys.command]]
+key = "prefix+a"
+type = "shell"
+command = "[ -x \"$HOME/.local/bin/sebas\" ] && \"$HOME/.local/bin/sebas\" go"
+description = "focus the sebas pane"
+
+# vim-tmux-navigator 相当。nvim / fzf 前面時は pass-through する
+[[keys.command]]
+key = "ctrl+h"
+type = "shell"
+command = "$HOME/.local/libexec/herdr-navigate left"
+description = "focus pane left (pass through to nvim/fzf)"
+
+[[keys.command]]
+key = "ctrl+j"
+type = "shell"
+command = "$HOME/.local/libexec/herdr-navigate down"
+description = "focus pane down (pass through to nvim/fzf)"
+
+[[keys.command]]
+key = "ctrl+k"
+type = "shell"
+command = "$HOME/.local/libexec/herdr-navigate up"
+description = "focus pane up (pass through to nvim/fzf)"
+
+[[keys.command]]
+key = "ctrl+l"
+type = "shell"
+command = "$HOME/.local/libexec/herdr-navigate right"
+description = "focus pane right (pass through to nvim/fzf)"
+
+[ui]
+# tmux の status-position top に対応
+tab_bar_position = "top"
+pane_borders = true
+show_agent_labels_on_pane_borders = true
+# サイドバーの agent 一覧を space 順ではなく attention queue 順にする
+# （blocked = 承認・質問待ち、done = 未確認のまま完了、を上に持ってくる）。
+# tmux には対応物が無い。
+agent_panel_sort = "priority"
+
+[ui.sidebar.spaces]
+rows = [["state_icon", "workspace"], ["branch", "git_status"]]
+
+[advanced]
+# scrollback の保持上限（herdr は行数ではなくバイト数で持つ）。
+# agent 出力は色 escape 込みで 1 行あたり 500B 程度になるため、
+# 約 100,000 行を保持できる想定で 50MB とする（herdr 既定は 10MB）。
+scrollback_limit_bytes = 50000000
+
+[experimental]
+# pane の中のアプリ（chafa・nvim の snacks.image）が出す Kitty graphics を、
+# 外側の端末（Ghostty）へ通す。既定の false だと herdr が受け取るだけで画像は出ない。
+# 実験機能なので、表示が崩れたらこの行を消して `herdr server reload-config` で戻す。
+kitty_graphics = true
+
+# `herdr integration install` が追記したもの。agent の通知を OS 通知ではなく
+# herdr 内の toast として出す。
+[ui.toast]
+delivery = "herdr"

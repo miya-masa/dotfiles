@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+
+# mise installs Go tools into a per-version GOBIN, so a Go upgrade leaves them behind.
+# Embedding the active Go version makes run_onchange rerun this script after an upgrade.
+# go version: {{ output "sh" "-c" "cd ~ && ~/.local/bin/mise current go 2>/dev/null || true" | trim }}
+
+set -o nounset
+set -o errexit
+trap 'echo "Aborting due to errexit on line $LINENO. Exit code: $?" >&2' ERR
+set -o errtrace
+set -o pipefail
+IFS=$'\n\t'
+
+echo "🔧 Installing Go development tools..."
+
+{{- if or (eq .chezmoi.os "linux") (eq .chezmoi.os "darwin") }}
+# Activate mise to ensure Go is available
+eval "$(~/.local/bin/mise activate bash)"
+{{- end }}
+
+# Install Go tools
+go install golang.org/x/tools/cmd/goimports@latest
+go install github.com/mattn/memo@latest
+go install github.com/google/gops@latest
+go install github.com/cweill/gotests/gotests@latest
+go install go.uber.org/mock/mockgen@latest
+go install github.com/google/wire/cmd/wire@latest
+go install github.com/fatih/gomodifytags@latest
+go install github.com/josharian/impl@master
+go install mvdan.cc/sh/v3/cmd/shfmt@latest
+go install gotest.tools/gotestsum@latest
+go install golang.org/x/tools/gopls@latest
+
+echo "✅ Go development tools installed successfully!"
